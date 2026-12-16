@@ -1,0 +1,174 @@
+name: TX Android 6 - Raspberry Pi 3A+ (experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_url:
+        description: "Verified Android 6.0.1 Raspberry Pi manifest repository URL"
+        required: true
+        type: string
+      manifest_branch:
+        description: "Verified Android 6.0.1 manifest branch (not a kernel branch)"
+        required: true
+        type: string
+      lunch_target:
+        description: "Product lunch target"
+        required: true
+        default: "tx_rpi3a-eng"
+        type: string
+      product_dir:
+        description: "Directory under out/target/product"
+        required: true
+        default: "tx_rpi3a"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tx-android6-rpi3a-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Configure a persistent Linux x86_64 self-hosted runner with labels:
+    # self-hosted, linux, x64, tx-android. Use an Android-6-compatible host
+    # image with Python 2 support and enough RAM/disk for a full AOSP build.
+    runs-on: [self-hosted, linux, x64, tx-android]
+    timeout-minutes: 720
+
+    env:
+      ANDROID_BUILD_TOP: ${{ github.workspace }}/android
+      KERNEL_BRANCH: rpi-4.4.y
+
+    steps:
+      - name: Checkout TX Android 6 configuration
+        uses: actions/checkout@v4
+
+      - name: Set up Java 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Check build host and install dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = "x86_64"
+          java -version
+          sudo apt-get update
+          sudo apt-get install -y \
+            git curl ca-certificates python2 \
+            bc bison flex g++ gcc make zip unzip rsync \
+            libssl-dev libncurses5-dev libxml2-utils \
+            gcc-arm-linux-gnueabihf
+          python2 --version
+          df -h
+          free -h
+
+      - name: Locate Android device configuration package
+        id: paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d "$GITHUB_WORKSPACE/Android/device/tx/rpi3a" ]]; then
+            echo "config_root=$GITHUB_WORKSPACE/Android" >> "$GITHUB_OUTPUT"
+          elif [[ -d "$GITHUB_WORKSPACE/device/tx/rpi3a" ]]; then
+            echo "config_root=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not find device/tx/rpi3a in the repository root or Android/."
+            exit 1
+          fi
+
+      - name: Install repo launcher
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize Android 6 source
+        env:
+          MANIFEST_URL: ${{ inputs.manifest_url }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -n "$MANIFEST_URL"
+          test -n "$MANIFEST_BRANCH"
+          mkdir -p "$ANDROID_BUILD_TOP"
+          cd "$ANDROID_BUILD_TOP"
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH"
+
+      - name: Sync Android source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$ANDROID_BUILD_TOP"
+          repo sync -c --no-clone-bundle --no-tags -j4 --fail-fast
+
+      - name: Install TX Raspberry Pi 3A+ device tree
+        env:
+          CONFIG_ROOT: ${{ steps.paths.outputs.config_root }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$ANDROID_BUILD_TOP/device/tx"
+          rm -rf "$ANDROID_BUILD_TOP/device/tx/rpi3a"
+          cp -a "$CONFIG_ROOT/device/tx/rpi3a" "$ANDROID_BUILD_TOP/device/tx/rpi3a"
+          test -f "$ANDROID_BUILD_TOP/device/tx/rpi3a/AndroidProducts.mk"
+          test -f "$ANDROID_BUILD_TOP/device/tx/rpi3a/tx_rpi3a.mk"
+          test -f "$ANDROID_BUILD_TOP/device/tx/rpi3a/BoardConfig.mk"
+
+      - name: Fetch Raspberry Pi legacy kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$ANDROID_BUILD_TOP/kernel"
+          git clone --depth=1 --branch "$KERNEL_BRANCH" \
+            https://github.com/raspberrypi/linux.git \
+            "$ANDROID_BUILD_TOP/kernel/rpi"
+
+      - name: Build Raspberry Pi 3 legacy kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          KERNEL_OUT="$ANDROID_BUILD_TOP/kernel/rpi/out"
+          make -C "$ANDROID_BUILD_TOP/kernel/rpi" O="$KERNEL_OUT" \
+            ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- bcm2709_defconfig
+          make -C "$ANDROID_BUILD_TOP/kernel/rpi" O="$KERNEL_OUT" \
+            ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
+            -j"$(nproc)" zImage dtbs
+          test -s "$KERNEL_OUT/arch/arm/boot/zImage"
+
+      - name: Build Android userspace
+        env:
+          LUNCH_TARGET: ${{ inputs.lunch_target }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$ANDROID_BUILD_TOP"
+          test -f build/envsetup.sh
+          source build/envsetup.sh
+
+          # Android 6-era trees may not consume COMMON_LUNCH_CHOICES.
+          add_lunch_combo tx_rpi3a-eng
+          add_lunch_combo tx_rpi3a-userdebug
+
+          lunch "$LUNCH_TARGET"
+          make -j"$(nproc)" ramdisk systemimage
+
+      - name: Upload Android and kernel outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TX-Android-6-RPI3Aplus
+          path: |
+            android/out/target/product/${{ inputs.product_dir }}/
+            android/kernel/rpi/out/arch/arm/boot/zImage
+            android/kernel/rpi/out/arch/arm/boot/dts/*.dtb
+          if-no-files-found: warn
+          retention-days: 7
