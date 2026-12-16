@@ -1,0 +1,98 @@
+name: TX Android 6 - Raspberry Pi 3A+ (experimental)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tx-android6-rpi3a-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # GitHub-hosted runner; no self-hosted runner is required.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 720
+
+    env:
+      KERNEL_BRANCH: rpi-4.4.y
+      ANDROID_DIR: ${{ github.workspace }}/Android
+      PRODUCT: tx_rpi3a
+      LUNCH_TARGET: tx_rpi3a-eng
+
+    steps:
+      - name: Checkout TX Android 6 configuration
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = "x86_64"
+          sudo apt-get update
+          sudo apt-get install -y git bc bison flex make gcc-arm-linux-gnueabihf
+          df -h
+          free -h
+
+      - name: Prepare Android source tree
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ ! -f "$ANDROID_DIR/build/envsetup.sh" ]]; then
+            echo "::error::Android 6 source tree is missing at $ANDROID_DIR."
+            echo "This workflow intentionally has no manifest/branch inputs."
+            echo "Place a verified Marshmallow source checkout on the self-hosted runner at this path."
+            exit 1
+          fi
+          mkdir -p "$ANDROID_DIR/device/tx"
+          rm -rf "$ANDROID_DIR/device/tx/rpi3a"
+          cp -a "$GITHUB_WORKSPACE/device/tx/rpi3a" "$ANDROID_DIR/device/tx/rpi3a"
+
+      - name: Fetch Raspberry Pi legacy kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$ANDROID_DIR/kernel"
+          if [[ -d "$ANDROID_DIR/kernel/rpi/.git" ]]; then
+            git -C "$ANDROID_DIR/kernel/rpi" fetch --depth=1 origin "$KERNEL_BRANCH"
+            git -C "$ANDROID_DIR/kernel/rpi" checkout -B "$KERNEL_BRANCH" FETCH_HEAD
+          else
+            rm -rf "$ANDROID_DIR/kernel/rpi"
+            git clone --depth=1 --branch "$KERNEL_BRANCH" \
+              https://github.com/raspberrypi/linux.git "$ANDROID_DIR/kernel/rpi"
+          fi
+
+      - name: Build Raspberry Pi 3 legacy kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          KERNEL="$ANDROID_DIR/kernel/rpi"
+          OUT="$KERNEL/out"
+          make -C "$KERNEL" O="$OUT" ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf- bcm2709_defconfig
+          make -C "$KERNEL" O="$OUT" ARCH=arm \
+            CROSS_COMPILE=arm-linux-gnueabihf- -j"$(nproc)" zImage dtbs
+          test -s "$OUT/arch/arm/boot/zImage"
+
+      - name: Build Android 6 images
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$ANDROID_DIR"
+          source build/envsetup.sh
+          lunch "$LUNCH_TARGET"
+          make -j"$(nproc)" ramdisk systemimage
+
+      - name: Upload build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TX-Android-6-RPI3Aplus
+          path: |
+            Android/out/target/product/tx_rpi3a/
+            Android/kernel/rpi/out/arch/arm/boot/zImage
+            Android/kernel/rpi/out/arch/arm/boot/dts/*.dtb
+          if-no-files-found: warn
+          retention-days: 7
