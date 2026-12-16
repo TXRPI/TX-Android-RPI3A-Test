@@ -1,0 +1,13 @@
+# TX Android — Raspberry Pi 3 Model A+ boot firmware configuration
+arm_64bit=0
+kernel=zImage
+device_tree=bcm2837-rpi-3-a-plus.dtb
+dtoverlay=vc4-kms-v3d
+disable_overscan=1
+hdmi_force_hotplug=1
+
+# IMPORTANT:
+# - The exact kernel filename, DTB location, VC4 mode and firmware options depend
+#   on the selected Android 6 Raspberry Pi port.
+# - A legacy Android 6 graphics stack may require a different display setup.
+# - Do not assume this config is boot-ready without testing.
