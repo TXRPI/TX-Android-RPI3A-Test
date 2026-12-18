@@ -1,0 +1,172 @@
+name: Build TX Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Target device"
+        type: choice
+        default: rpi3b_plus
+        options: [all, rpi3b_plus, rpi3a_plus, rpi_cm3, rpi_zero2w]
+      variant:
+        description: "Build variant"
+        type: choice
+        default: userdebug
+        options: [userdebug, eng]
+      kernel_branch:
+        description: "raspberrypi/linux branch"
+        type: string
+        default: rpi-4.19.y
+      publish_release:
+        description: "Publish a GitHub Release with the images"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  AOSP_BRANCH: android-6.0.1_r81
+
+jobs:
+  matrix:
+    runs-on: ubuntu-22.04
+    outputs:
+      devices: ${{ steps.m.outputs.devices }}
+    steps:
+      - id: m
+        run: |
+          if [ "${{ inputs.device }}" = "all" ]; then
+            echo 'devices=["rpi3b_plus","rpi3a_plus","rpi_cm3","rpi_zero2w"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'devices=["${{ inputs.device }}"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.matrix.outputs.devices) }}
+    steps:
+      - name: Free disk space (AOSP needs ~60 GB with a shallow sync)
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 4096
+          swap-size-mb: 8192
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+
+      - uses: actions/checkout@v4
+
+      - name: Host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf bc bison flex libssl-dev libelf-dev \
+            dosfstools fdisk xz-utils rsync git curl python3 libncurses-dev
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name  "TX Android CI"
+          git config --global user.email "ci@txandroid.local"
+          git config --global color.ui false
+
+      - name: Preflight - check extra manifest repos exist
+        run: |
+          python3 - <<'EOF'
+          import subprocess, sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("manifests/txandroid.xml").getroot()
+          remotes = {r.get("name"): r.get("fetch") for r in root.findall("remote")}
+          bad = []
+          for p in root.findall("project"):
+              url = f'{remotes[p.get("remote")]}/{p.get("name")}'
+              rev = p.get("revision") or "HEAD"
+              r = subprocess.run(["git", "ls-remote", "--exit-code", url, rev],
+                                 capture_output=True, text=True,
+                                 env={"GIT_TERMINAL_PROMPT": "0", "PATH": "/usr/bin:/bin"})
+              print(("OK   " if r.returncode == 0 else "FAIL ") + url, rev)
+              if r.returncode != 0:
+                  bad.append(url)
+          if bad:
+              sys.exit("Fix manifests/txandroid.xml - these repos/branches were not found:\n  " + "\n  ".join(bad))
+          EOF
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache
+          key: ccache-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.device }}-
+
+      - name: Build kernel
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+        run: scripts/build-kernel.sh "$GITHUB_WORKSPACE/work"
+
+      - name: Fetch firmware
+        run: scripts/fetch-firmware.sh "$GITHUB_WORKSPACE/work" "${{ matrix.device }}"
+
+      - name: Sync AOSP (shallow)
+        run: |
+          mkdir -p aosp/.repo/local_manifests ccache
+          cd aosp
+          repo init -u https://android.googlesource.com/platform/manifest -b "$AOSP_BRANCH" --depth=1 --no-tags
+          cp "$GITHUB_WORKSPACE/manifests/txandroid.xml" .repo/local_manifests/txandroid.xml
+          repo sync -c -j8 --no-tags --no-clone-bundle --force-sync --optimized-fetch --retry-fetches=5
+
+      - name: Add TX Android device + vendor trees
+        run: |
+          mkdir -p aosp/device aosp/vendor
+          rm -rf aosp/device/txandroid aosp/vendor/txandroid
+          cp -a device/txandroid aosp/device/txandroid
+          cp -a vendor/txandroid aosp/vendor/txandroid
+
+      - name: Build container image
+        run: docker build -t txandroid-builder docker
+
+      - name: Build Android (stops cleanly before the 6 h limit; re-run to resume with a warm ccache)
+        run: |
+          timeout 335m docker run --rm \
+            -v "$GITHUB_WORKSPACE/aosp:/aosp" \
+            -v "$GITHUB_WORKSPACE/ccache:/ccache" \
+            -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" \
+            -e JOBS=$(( $(nproc) + 1 )) \
+            txandroid-builder \
+            /scripts/build-aosp.sh "tx_${{ matrix.device }}" "${{ inputs.variant }}"
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ccache
+          key: ccache-${{ matrix.device }}-${{ github.run_id }}
+
+      - name: Assemble SD card image
+        run: |
+          scripts/mkimg.sh "${{ matrix.device }}" \
+            "aosp/out/target/product/${{ matrix.device }}" \
+            "work/kernel-out" \
+            "work/rpi-firmware" \
+            "$GITHUB_WORKSPACE/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TX-Android-${{ matrix.device }}
+          path: dist/*.img.xz
+          compression-level: 0
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="tx-android-6.0.1-${{ github.run_number }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "TX Android 6.0.1 #${{ github.run_number }}" --notes "Android 6.0.1 for Raspberry Pi 3A+/3B+/CM3/Zero 2 W"
+          gh release upload "$TAG" dist/*.img.xz --clobber
